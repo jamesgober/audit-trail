@@ -951,14 +951,17 @@ while it is being verified is refused.
 | Outcome | `open_file` | `open_file_repairing_tail` |
 |---|---|---|
 | every record verifies | `Ok` | `Ok` |
-| the file ends inside a record or the header, or in zeros where a record should start (a crash while writing, a cut file) | `Error::Truncated`, file unchanged | the incomplete bytes are copied to `<path>.cut-<offset>` (`.cut-<offset>.<n>` when taken; owner-only, synced), then cut; a file cut inside its header gets a fresh one; `OpenReport::cut` says how many bytes and where |
-| a record was changed, removed, or reordered | `Error::HashMismatch`, `LinkMismatch`, `IdMismatch`, or `NonMonotonicClock` | the same; nothing is cut |
-| a bad header or an undecodable record | `Error::InvalidFormat` | the same |
+| the file ends inside a record or the header, in zeros where a record should start, or in a record that does not decode or verify (a crash while writing, a last write whose length reached the disk but some of whose bytes did not, a cut file) | `Error::Truncated`, file unchanged | the incomplete bytes are copied to `<path>.cut-<offset>` (`.cut-<offset>.<n>` when taken; owner-only, synced), then cut; a file cut inside its header gets a fresh one; `OpenReport::cut` says how many bytes and where |
+| a record that others follow does not verify: a record was changed or reordered, or one other than the last two was removed | `Error::HashMismatch`, `LinkMismatch`, `IdMismatch`, or `NonMonotonicClock` | the same; nothing is cut |
+| a bad header, or an undecodable record that others follow | `Error::InvalidFormat` | the same |
 | an I/O failure, a symbolic link, a file others can write, a file locked by another chain, a file that grew while it was read | `Error::Io` | the same |
 
 The incomplete bytes cannot be told apart from a record whose length was
-tampered with, which is why they are kept, not deleted, and why a caller
-should report `OpenReport::cut` prominently.
+tampered with, from a changed last record, or from the last record after
+the one before it was removed, which is why they are kept,
+not deleted, and why a caller should report `OpenReport::cut`
+prominently. Cutting them removes no more than removing records from the
+end would, which verification cannot see either.
 
 Verification cannot see records removed from the end of the file, or a
 file rewritten by someone able to recompute the hashes. Keep the tail

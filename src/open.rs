@@ -119,14 +119,19 @@ where
     /// # Errors
     ///
     /// * [`Error::Truncated`] - the file ends inside a record or inside the
-    ///   header, or ends in zero bytes where a record should start: a crash
-    ///   while writing, or a cut file. Nothing is changed;
-    ///   [`Chain::open_file_repairing_tail`] can cut the incomplete record.
+    ///   header, ends in zero bytes where a record should start, or ends in
+    ///   a record that does not decode or verify: a crash while writing
+    ///   (a last write whose length reached the disk but some of whose
+    ///   bytes did not), or a cut file.
+    ///   Nothing is changed; [`Chain::open_file_repairing_tail`] can cut the
+    ///   incomplete record.
     /// * [`Error::HashMismatch`], [`Error::LinkMismatch`],
-    ///   [`Error::IdMismatch`], [`Error::NonMonotonicClock`] - a record was
-    ///   changed, removed, or reordered: the chain does not verify.
-    /// * [`Error::InvalidFormat`] - the header or a record does not decode,
-    ///   or a record's field contains the hash's separator byte.
+    ///   [`Error::IdMismatch`], [`Error::NonMonotonicClock`] - a record
+    ///   that others follow does not verify: a record was changed or
+    ///   reordered, or one other than the last two was removed.
+    /// * [`Error::InvalidFormat`] - the header, or a record that others
+    ///   follow, does not decode, or such a record's field contains the
+    ///   hash's separator byte.
     /// * [`Error::Io`] - the file cannot be opened, read, written or
     ///   synced; `path` is a symbolic link or not a regular file; others
     ///   can write the file; another chain holds the file's lock; or the
@@ -140,12 +145,17 @@ where
     /// first copied to `<path>.cut-<offset>` (or `<path>.cut-<offset>.<n>`
     /// when that name is taken; owner-only on Unix, synced), then removed
     /// from the chain file. Records that verify are never touched, and
-    /// nothing is cut when verification fails. A file cut inside its
-    /// header is cut to nothing and given a fresh header.
+    /// nothing is cut when a record that others follow fails verification.
+    /// A file cut inside its header is cut to nothing and given a fresh
+    /// header.
     ///
     /// The bytes cannot be told apart from a record whose length was
-    /// tampered with, which is why they are kept rather than deleted and
-    /// why the caller should report [`OpenReport::cut`] prominently.
+    /// tampered with, from a changed last record, or from the last record
+    /// after the one before it was removed, which is why they are
+    /// kept rather than deleted and why the caller should report
+    /// [`OpenReport::cut`] prominently. Cutting them removes no more than
+    /// removing records from the end would, which verification cannot see
+    /// either.
     ///
     /// # Errors
     ///
@@ -233,7 +243,9 @@ fn write_header(file: &mut File) -> Result<()> {
 }
 
 /// Reads and verifies every complete record. Stops at the end of the file
-/// or at an incomplete last record; fails on anything that does not verify.
+/// or at an incomplete last record (one that is cut short, or that fits the
+/// file but does not decode or verify); fails on any other record that does
+/// not verify.
 ///
 /// Records are decoded in place from one reused buffer, so the scan does
 /// not allocate per record. The buffer is as large as the largest record,
@@ -308,11 +320,23 @@ fn scan<H: Hasher>(file: &File, len: u64, hasher: H) -> Result<Scan<H>> {
         reader
             .read_exact(&mut scratch[4..])
             .map_err(|_| Error::Io)?;
-        let (record, consumed) = codec::decode_frame(&scratch)?;
-        if consumed != frame {
-            return Err(Error::InvalidFormat);
+        let checked = codec::decode_frame(&scratch).and_then(|(record, consumed)| {
+            if consumed == frame {
+                verifier.verify(&record)
+            } else {
+                Err(Error::InvalidFormat)
+            }
+        });
+        match checked {
+            Ok(()) => {}
+            // A last record that fits the file but does not decode or
+            // verify: a last write that reached the disk only in part
+            // (its length did, some of its bytes did not). A changed last
+            // record leaves the same bytes; the repairing open keeps
+            // them. A record that others follow is never taken for one.
+            Err(_) if frame_len == remaining => break,
+            Err(error) => return Err(error),
         }
-        verifier.verify(&record)?;
         records += 1;
         offset += frame_len;
     }

@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A last record torn after its length no longer stops the file from
+  opening.** When the last append reached the disk only in part (the
+  file's new length and the record's length did, some of its other bytes
+  did not: a power cut in the middle of the write), `Chain::open_file`
+  refused with `Error::HashMismatch` or `Error::InvalidFormat`, the errors
+  of a tampered record, and `Chain::open_file_repairing_tail` refused the
+  same way, so the log could not be opened at all. A last record that
+  fits the file but does not decode or verify, with nothing after it, is
+  now an incomplete last record: `open_file` returns `Error::Truncated`
+  and changes nothing, and `open_file_repairing_tail` keeps its bytes in
+  `<path>.cut-<offset>` and cuts it, as for a record cut short. A changed
+  last record leaves the same bytes and is treated the same way; a
+  changed record that others follow is still `Error::HashMismatch`. A
+  tear that reaches the length itself (the block holding all or part of
+  it lost) is still refused.
+
 ---
 
 ## [1.2.0] - 2026-11-04

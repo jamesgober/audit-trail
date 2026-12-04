@@ -187,6 +187,75 @@ fn a_cut_last_record_is_reported_and_can_be_repaired_with_evidence_kept() {
 }
 
 #[test]
+fn a_last_record_that_does_not_verify_is_an_incomplete_record() {
+    // The length of the file with two records.
+    let good_len = {
+        let dir = Dir::new("reference-last");
+        let (mut chain, _r) = Chain::open_file(dir.file(), Sha256Hasher::new(), tick(1)).unwrap();
+        append(&mut chain, 2);
+        drop(chain);
+        fs::metadata(dir.file()).unwrap().len() as usize
+    };
+    // A crash where the last write reached the disk only in part, its
+    // length complete and its end zeros; and a last record with one byte
+    // changed, which leaves the same kind of bytes.
+    fn torn(bytes: &mut [u8], good_len: usize) {
+        let half = good_len + (bytes.len() - good_len) / 2;
+        bytes[half..].fill(0);
+    }
+    fn changed(bytes: &mut [u8], good_len: usize) {
+        let position = bytes.windows(6).rposition(|w| w == b"item:0").unwrap();
+        assert!(position > good_len);
+        bytes[position + 5] = b'7';
+    }
+    type Damage = fn(&mut [u8], usize);
+    let damages: [(&str, Damage); 2] = [("torn", torn), ("changed", changed)];
+    for (label, damage) in damages {
+        let dir = Dir::new(label);
+        let path = dir.file();
+        let (mut chain, _report) = Chain::open_file(&path, Sha256Hasher::new(), tick(1)).unwrap();
+        append(&mut chain, 2);
+        // A third record whose target repeats the first's, so `changed`
+        // finds it last.
+        let _id = chain
+            .append(
+                Actor::new("admin"),
+                Action::new("item.update"),
+                Target::new("item:0"),
+                Outcome::Success,
+            )
+            .unwrap();
+        chain.sink_mut().sync().unwrap();
+        drop(chain);
+        let mut bytes = fs::read(&path).unwrap();
+        damage(&mut bytes, good_len);
+        fs::write(&path, &bytes).unwrap();
+
+        let error = Chain::open_file(&path, Sha256Hasher::new(), tick(10)).err();
+        assert_eq!(error, Some(Error::Truncated), "{label}");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "{label}: open_file changed the file"
+        );
+
+        let (mut chain, report) =
+            Chain::open_file_repairing_tail(&path, Sha256Hasher::new(), tick(10)).unwrap();
+        assert_eq!(report.records(), 2, "{label}");
+        let (cut, kept) = report.cut().unwrap();
+        assert_eq!(cut as usize, bytes.len() - good_len, "{label}");
+        assert_eq!(
+            fs::read(kept).unwrap(),
+            bytes[good_len..].to_vec(),
+            "{label}"
+        );
+        append(&mut chain, 1);
+        drop(chain);
+        assert_eq!(verify_all(&path), 3, "{label}");
+    }
+}
+
+#[test]
 fn a_corrupt_length_cannot_allocate_past_the_file() {
     let dir = Dir::new("length");
     let path = dir.file();
